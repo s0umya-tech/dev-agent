@@ -1,22 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import './App.css'
-import { apiFetch, getToken, setToken } from './api'
+import { apiFetch, detectOS } from './api'
 
 const STORAGE_KEY = 'dev-agent-session-id'
-
-function ToolCallBubble({ name, args, result }) {
-  const isError = typeof result === 'string' && result.startsWith('Error')
-  return (
-    <div className="bubble tool-bubble">
-      <div className="tool-header">
-        <span className="tool-icon">⚙</span>
-        <span className="tool-name">{name}</span>
-      </div>
-      {args?.command && <pre className="tool-command">$ {args.command}</pre>}
-      <pre className={`tool-result ${isError ? 'tool-result-error' : ''}`}>{result}</pre>
-    </div>
-  )
-}
 
 function TypingIndicator() {
   return (
@@ -28,36 +14,7 @@ function TypingIndicator() {
   )
 }
 
-function TokenGate({ onUnlock, error }) {
-  const [value, setValue] = useState('')
-  return (
-    <div className="token-gate">
-      <form
-        className="token-card"
-        onSubmit={(e) => {
-          e.preventDefault()
-          if (value.trim()) onUnlock(value.trim())
-        }}
-      >
-        <h2>Access token required</h2>
-        <p>Enter the agent access token to start chatting.</p>
-        <input
-          type="password"
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          placeholder="Access token"
-          autoFocus
-        />
-        <button type="submit" disabled={!value.trim()}>Unlock</button>
-        {error && <p className="token-error">{error}</p>}
-      </form>
-    </div>
-  )
-}
-
 export default function App() {
-  const [unlocked, setUnlocked] = useState(!!getToken())
-  const [authError, setAuthError] = useState(null)
   const [sessionId, setSessionId] = useState(null)
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState('')
@@ -65,9 +22,9 @@ export default function App() {
   const [error, setError] = useState(null)
   const bottomRef = useRef(null)
   const textareaRef = useRef(null)
+  const clientOS = useRef(detectOS())
 
   useEffect(() => {
-    if (!unlocked) return
     const init = async () => {
       const existing = sessionStorage.getItem(STORAGE_KEY)
       if (existing) {
@@ -79,27 +36,16 @@ export default function App() {
         const data = await res.json()
         sessionStorage.setItem(STORAGE_KEY, data.sessionId)
         setSessionId(data.sessionId)
-      } catch (err) {
-        if (err.unauthorized) {
-          setUnlocked(false)
-          setAuthError(err.message)
-        } else {
-          setError('Could not reach the agent server.')
-        }
+      } catch {
+        setError('Could not reach the agent server.')
       }
     }
     init()
-  }, [unlocked])
+  }, [])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, loading])
-
-  const handleUnlock = (token) => {
-    setToken(token)
-    setAuthError(null)
-    setUnlocked(true)
-  }
 
   const send = async () => {
     const text = input.trim()
@@ -113,7 +59,7 @@ export default function App() {
     try {
       const res = await apiFetch('/api/chat', {
         method: 'POST',
-        body: JSON.stringify({ sessionId, message: text }),
+        body: JSON.stringify({ sessionId, message: text, clientOS: clientOS.current }),
       })
       const data = await res.json()
 
@@ -121,19 +67,10 @@ export default function App() {
         throw new Error(data.error || 'Agent request failed')
       }
 
-      const newMessages = data.events.map((event) =>
-        event.type === 'tool_call'
-          ? { role: 'tool', name: event.name, args: event.args, result: event.result }
-          : { role: 'agent', text: event.text }
-      )
+      const newMessages = data.events.map((event) => ({ role: 'agent', text: event.text }))
       setMessages((prev) => [...prev, ...newMessages])
     } catch (err) {
-      if (err.unauthorized) {
-        setUnlocked(false)
-        setAuthError(err.message)
-      } else {
-        setError(err.message || 'Something went wrong')
-      }
+      setError(err.message || 'Something went wrong')
     } finally {
       setLoading(false)
     }
@@ -156,10 +93,6 @@ export default function App() {
     setError(null)
   }
 
-  if (!unlocked) {
-    return <TokenGate onUnlock={handleUnlock} error={authError} />
-  }
-
   return (
     <div className="app">
       <header className="app-header">
@@ -176,7 +109,7 @@ export default function App() {
         {messages.length === 0 && !loading && (
           <div className="empty-state">
             <p>Ask me to build, debug, or explain something.</p>
-            <p className="empty-hint">e.g. "Create a Node Express server with a /health endpoint"</p>
+            <p className="empty-hint">e.g. "Give me the commands to create a Node Express server with a /health endpoint"</p>
           </div>
         )}
 
@@ -185,13 +118,6 @@ export default function App() {
             return (
               <div key={i} className="bubble-row user-row">
                 <div className="bubble user-bubble">{msg.text}</div>
-              </div>
-            )
-          }
-          if (msg.role === 'tool') {
-            return (
-              <div key={i} className="bubble-row agent-row">
-                <ToolCallBubble name={msg.name} args={msg.args} result={msg.result} />
               </div>
             )
           }

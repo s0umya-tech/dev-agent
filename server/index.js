@@ -1,14 +1,12 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import { randomUUID, timingSafeEqual } from "crypto";
+import rateLimit from "express-rate-limit";
+import { randomUUID } from "crypto";
 import { runTurn, resetSession } from "./agent.js";
 
-if (!process.env.AGENT_TOKEN) {
-    throw new Error("AGENT_TOKEN environment variable is not set. Set it to a long random secret in .env.");
-}
-
 const app = express();
+app.set("trust proxy", 1);
 
 const allowedOrigins = process.env.ALLOWED_ORIGINS
     ? process.env.ALLOWED_ORIGINS.split(",").map((o) => o.trim())
@@ -17,35 +15,26 @@ const allowedOrigins = process.env.ALLOWED_ORIGINS
 app.use(cors({ origin: allowedOrigins }));
 app.use(express.json());
 
-const requireToken = (req, res, next) => {
-    const header = req.headers.authorization || "";
-    const provided = header.startsWith("Bearer ") ? header.slice(7) : "";
-    const expected = process.env.AGENT_TOKEN;
-
-    const providedBuf = Buffer.from(provided);
-    const expectedBuf = Buffer.from(expected);
-
-    const valid =
-        providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf);
-
-    if (!valid) {
-        return res.status(401).json({ error: "Unauthorized" });
-    }
-    next();
-};
+// This API is open to anonymous visitors, so cap requests per IP to keep
+// the shared Gemini quota/cost from being drained by a single user or bot.
+const chatLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many messages. Please wait a minute and try again." }
+});
 
 app.get("/api/health", (_req, res) => {
     res.json({ ok: true });
 });
 
-app.use("/api", requireToken);
-
 app.post("/api/session", (_req, res) => {
     res.json({ sessionId: randomUUID() });
 });
 
-app.post("/api/chat", async (req, res) => {
-    const { sessionId, message } = req.body || {};
+app.post("/api/chat", chatLimiter, async (req, res) => {
+    const { sessionId, message, clientOS } = req.body || {};
 
     if (!sessionId || typeof sessionId !== "string") {
         return res.status(400).json({ error: "sessionId is required" });
@@ -53,9 +42,12 @@ app.post("/api/chat", async (req, res) => {
     if (!message || typeof message !== "string" || !message.trim()) {
         return res.status(400).json({ error: "message is required" });
     }
+    if (message.length > 4000) {
+        return res.status(400).json({ error: "message is too long (max 4000 characters)" });
+    }
 
     try {
-        const events = await runTurn(sessionId, message);
+        const events = await runTurn(sessionId, message, clientOS);
         res.json({ events });
     } catch (error) {
         console.error(error);
